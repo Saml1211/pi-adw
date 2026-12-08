@@ -1,5 +1,16 @@
 import assert from "node:assert";
-import registerAdw, { executeAdwPipeline, detectVerificationCommand } from "./index.ts";
+import registerAdw, { executeAdwPipeline, detectVerificationCommand, runBounded } from "./index.ts";
+
+// Do not resolve a real Jev credential or use the network in this suite.
+process.env.TYPESAFE_API_KEY = "test-key-not-real";
+globalThis.fetch = async () => new Response("offline test", { status: 503 });
+
+if (process.platform === "win32") {
+  const verify = 'x=' + 'a'.repeat(12_000) + '; printf "verified=%s" "${#x}"; exit 17';
+  const result = await runBounded(verify, { cwd: process.cwd(), timeoutMs: 4000 });
+  assert.equal(result.code, 17, "the tail of a long verify command must execute, not false-pass");
+  assert.equal(result.out, "verified=12000");
+}
 
 console.log("=== Testing pi-adw extension (Hardened) ===");
 
@@ -62,13 +73,10 @@ assert.equal(skippedRes.testStatus, "skipped", "Empty verification command must 
 assert(skippedRes.reportMarkdown.includes("SKIPPED"), "Markdown report must state SKIPPED");
 console.log("✓ Verification skipped state verified (prevents false-positive test passes)");
 
-console.log("\nALL TESTS PASSED! pi-adw is fully hardened.");
-
 // Regression checks for the verification gate
 {
   const { executeAdwPipeline } = await import("./index.ts");
   const assert = (await import("node:assert")).default;
-  delete process.env.TYPESAFE_API_KEY;
   let compactCalls = 0;
   const hotCtx: any = { compact: () => compactCalls++, getContextUsage: () => ({ tokens: 99000, contextWindow: 100000, percent: 99 }), ui: { notify: () => {} } };
   // never compacts (ctx.compact aborts the run and would discard the report)
@@ -85,6 +93,8 @@ console.log("\nALL TESTS PASSED! pi-adw is fully hardened.");
   console.log("✓ no compaction, 3 MB output passes, failure + abort reported as fail");
 }
 
+// POSIX process-group semantics are not provided by Windows taskkill.
+if (process.platform !== "win32") {
 // Process control: TERM-ignoring command must not pass after timeout; descendants die on abort
 {
   const { executeAdwPipeline } = await import("./index.ts");
@@ -149,6 +159,8 @@ console.log("\nALL TESTS PASSED! pi-adw is fully hardened.");
   console.log("✓ closed-pipe background child: killed, reported as strays");
 }
 
+}
+
 // ---- review 3 regressions. The runBounded block is run in a vm against a mocked OS, so cancellation and
 // recycled process-group ids can be staged deterministically without touching a real process.
 {
@@ -191,7 +203,7 @@ console.log("\nALL TESTS PASSED! pi-adw is fully hardened.");
     let release!: () => void;
     const gate = new Promise<void>((r) => { release = r; });
     const w3 = sandbox({ process: { platform: "win32" }, gate, spawn: () => { w3.spawned++; throw new Error("must not spawn"); } });
-    vm.runInContext('winShell = async () => { await gate; return "sh"; };', w3);
+    vm.runInContext('windowsShellConfig = async () => { await gate; return { shell: "sh", args: ["-c"] }; };', w3);
     const ac = new AbortController();
     const pending = w3.runBounded("echo REVIEW3_PREABORT", opts(ac.signal));
     ac.abort();
@@ -230,7 +242,7 @@ console.log("\nALL TESTS PASSED! pi-adw is fully hardened.");
   console.log("✓ stray group: signalled while provably ours, left alone once recycled");
 
   // 3. winShell follows Pi's effective settings: trusted project settings override the global shellPath
-  {
+  if (process.platform !== "win32") {
     const base = realpathSync(mkdtempSync(join(tmpdir(), "pi-settings-")));
     const agent = join(base, "agent"), proj = join(base, "proj");
     mkdirSync(agent, { recursive: true });
@@ -278,8 +290,8 @@ console.log("\nALL TESTS PASSED! pi-adw is fully hardened.");
   }
 }
 
-// 4. a PASS verdict still carries the cleanup warning (it used to be dropped unless the run failed)
-{
+// 4. a POSIX PASS verdict still carries the cleanup warning (used to be dropped unless the run failed)
+if (process.platform !== "win32") {
   const { mkdtempSync, readFileSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
@@ -295,3 +307,4 @@ console.log("\nALL TESTS PASSED! pi-adw is fully hardened.");
   assert.match(r.reportMarkdown, /Cleanup:\*\* the verify command left background processes/, r.reportMarkdown);
   console.log("✓ PASS report keeps the stray-process warning");
 }
+console.log("\nADW checks passed.");

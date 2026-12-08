@@ -157,7 +157,7 @@ const projectTrusted = (agentDir: string, cwd: string): boolean => {
   } catch { return false; }
 };
 // The shell Pi itself would use: Pi's merged global + (trusted) project settings, shellPath normalised.
-export async function winShell(): Promise<string> {
+async function windowsShellConfig() {
   const pi: any = await import("@earendil-works/pi-coding-agent");
   let shellPath: string | undefined;
   try {
@@ -166,7 +166,12 @@ export async function winShell(): Promise<string> {
   } catch {}
   const sh = pi.getShellConfig(shellPath);
   if (sh.commandTransport === "stdin") throw new Error("only WSL bash found; install Git for Windows or set shellPath in Pi settings.json");
-  return sh.shell;
+  const commandKey = sh.commandTransport === "env" ? pi.SHELL_COMMAND_ENV_VAR : undefined;
+  if (sh.commandTransport === "env" && !commandKey) throw new Error("Pi did not export its shell command environment key");
+  return { shell: sh.shell as string, args: sh.args as string[], commandKey: commandKey as string | undefined };
+}
+export async function winShell(): Promise<string> {
+  return (await windowsShellConfig()).shell;
 }
 // Pids in process group pgid, never the leader itself (its pid IS the id, so a recycled group would match it); [] if ps fails.
 const groupMembers = (pgid: number): number[] => {
@@ -185,11 +190,17 @@ const keepAnchor = (anchor: number[], pgid: number): number[] | null => {
 export async function runBounded(cmd: string, o: { cwd: string; timeoutMs: number; signal?: AbortSignal; maxBytes?: number }): Promise<BoundedResult> {
   const none = (out: string, aborted: boolean): BoundedResult => ({ code: null, out, timedOut: false, aborted, escaped: false, strays: false, foreign: false });
   if (o.signal?.aborted) return none("", true); // already cancelled: never start it
-  let shell = "bash";
-  if (win) try { shell = await winShell(); } catch (e: any) { return none(`runBounded: ${e?.message ?? e}`, false); }
+  let launch: { shell: string; args: string[]; commandKey?: string } = { shell: "bash", args: ["-c"] };
+  if (win) try { launch = await windowsShellConfig(); } catch (e: any) { return none(`runBounded: ${e?.message ?? e}`, false); }
   if (o.signal?.aborted) return none("", true); // cancelled while the shell was resolved (no await between here and spawn)
+  const { shell, args, commandKey } = launch;
+  // Modern Pi uses env transport for Windows Bash because long argv can execute only a prefix.
+  // Use the host's runner too (it unsets this variable before executing the test command).
   return new Promise((resolve) => {
-    const child = spawn(shell, ["-c", cmd], { cwd: o.cwd, detached: !win, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(shell, commandKey ? args : [...args, cmd], {
+      cwd: o.cwd, detached: !win, windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
+      env: commandKey ? { ...process.env, [commandKey]: cmd } : undefined,
+    });
     const max = o.maxBytes ?? 10 * 1024 * 1024;
     const chunks: Buffer[] = [];
     let bytes = 0, truncated = false;
